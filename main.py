@@ -33,6 +33,10 @@ REQUIRED_TOKENS = (
     "Tips:",
 )
 
+# The brief fixes the eggs' phrasing and asks for three numbered tips.
+EGGS_LITERAL = "4 eggs (200 g)"
+TIP_MARKERS = ("1)", "2)", "3)")
+
 # The brief is built on exactly 1 kg of flour; the dough line must say so,
 # and every staple must carry an amount ("yeast 14 g", "milk 400 ml", ...).
 AMOUNT_RE = {
@@ -44,9 +48,22 @@ AMOUNT_RE = {
 def load_entry() -> str:
     """Return the entry text with trailing newlines removed."""
     path = Path(__file__).resolve().parent / "entry.txt"
-    raw = path.read_bytes()
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raise SystemExit(f"error: entry file not found: {path}") from None
     text = raw.decode("utf-8")  # strict: raises on invalid UTF-8
     return text.rstrip("\n")
+
+
+def check_amounts(text: str) -> None:
+    """Raise ValueError if a staple lacks an amount or flour is not 1000 g."""
+    for name, pattern in AMOUNT_RE.items():
+        match = pattern.search(text)
+        if match is None:
+            raise ValueError(f"entry gives no amount for {name}")
+        if name == "flour" and int(match.group(1)) != 1000:
+            raise ValueError("entry is not built on exactly 1000 g of flour")
 
 
 def validate(text: str) -> None:
@@ -58,15 +75,10 @@ def validate(text: str) -> None:
     missing = [tok for tok in REQUIRED_TOKENS if tok not in text]
     if missing:
         raise ValueError(f"entry is missing required components: {missing}")
-    for name, pattern in AMOUNT_RE.items():
-        match = pattern.search(text)
-        if match is None:
-            raise ValueError(f"entry gives no amount for {name}")
-        if name == "flour" and int(match.group(1)) != 1000:
-            raise ValueError("entry is not built on exactly 1000 g of flour")
-    if "4 eggs (200 g)" not in text:
-        raise ValueError("entry does not state the eggs as 4 eggs (200 g)")
-    for marker in ("1)", "2)", "3)"):
+    check_amounts(text)
+    if EGGS_LITERAL not in text:
+        raise ValueError(f"entry does not state the eggs as {EGGS_LITERAL}")
+    for marker in TIP_MARKERS:
         if marker not in text:
             raise ValueError(f"entry is missing tip {marker}")
 
