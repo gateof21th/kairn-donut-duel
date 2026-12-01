@@ -1,119 +1,123 @@
 #!/usr/bin/env python3
-"""Donut Duel entry program.
+"""Donut Duel — pillow donuts from 1 kg of high-protein flour.
 
-Reads the recipe in entry.txt (kept beside this file), validates it against
-the competition gate (UTF-8 text of 1 to 1000 characters, not only white
-space) and against the brief's required components, then writes it to
-$MAKEFUN_OUTPUT_DIR/entry.txt (default /output/entry.txt) atomically and
-verifies the written bytes by reading them back.
+The competition entry is the recipe stored in ``entry.txt`` next to this
+file.  This program is its delivery mechanism: it reads the recipe, checks
+that every element the brief demands is really there (the kilo of flour,
+the eggs, the tangzhong, both glazes and the numbered tips), and then
+publishes the recipe, unchanged, to ``entry.txt`` inside the output
+directory named by ``MAKEFUN_OUTPUT_DIR`` (default ``/output``).
 
-Standard library only. Deterministic: the same entry.txt always produces
-the same output file.
+Only the Python standard library is used, and the program is fully
+deterministic: same input file, same published bytes.
 """
+
+from __future__ import annotations
 
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 
-MAX_CHARS = 1000
+HERE = Path(__file__).resolve().parent
+ENTRY_FILE = HERE / "entry.txt"
 
-# Components the brief requires the recipe text to name.
-REQUIRED_TOKENS = (
-    "flour",
-    "yeast",
-    "sugar",
-    "eggs",
-    "milk",
-    "butter",
-    "salt",
-    "Glaze A",
-    "Glaze B",
-    "Tips:",
-)
+# The gate: a non-empty UTF-8 text of at most one thousand characters.
+CHAR_LIMIT = 1000
 
-# The brief fixes the eggs' phrasing and asks for three numbered tips.
-EGGS_LITERAL = "4 eggs (200 g)"
-TIP_MARKERS = ("1)", "2)", "3)")
-
-# The brief is built on exactly 1 kg of flour; the dough line must say so,
-# and every staple must carry an amount ("yeast 14 g", "milk 400 ml", ...).
-AMOUNT_RE = {
-    name: re.compile(rf"\b{name}\s+(\d+)\s*(g|ml)\b")
-    for name in ("flour", "yeast", "sugar", "salt", "butter", "milk")
+# Ingredients whose quantity the recipe must state, with the unit it uses.
+MEASURED = {
+    "flour": "g",
+    "yeast": "g",
+    "sugar": "g",
+    "salt": "g",
+    "butter": "g",
+    "milk": "ml",
 }
 
-
-def load_entry() -> str:
-    """Return the entry text with trailing newlines removed."""
-    path = Path(__file__).resolve().parent / "entry.txt"
-    try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        raise SystemExit(f"error: entry file not found: {path}") from None
-    text = raw.decode("utf-8")  # strict: raises on invalid UTF-8
-    return text.rstrip("\n")
+# Phrases that mark the structural parts of the recipe.
+SECTION_MARKERS = ("Tangzhong:", "Glaze A", "Glaze B", "Tips:")
 
 
-def check_amounts(text: str) -> None:
-    """Raise ValueError if a staple lacks an amount or flour is not 1000 g."""
-    for name, pattern in AMOUNT_RE.items():
-        match = pattern.search(text)
-        if match is None:
-            raise ValueError(f"entry gives no amount for {name}")
-        if name == "flour" and int(match.group(1)) != 1000:
-            raise ValueError("entry is not built on exactly 1000 g of flour")
+def read_recipe() -> str:
+    """Load entry.txt as text, dropping any trailing blank lines."""
+    if not ENTRY_FILE.is_file():
+        raise SystemExit(f"missing recipe file: {ENTRY_FILE}")
+    return ENTRY_FILE.read_text(encoding="utf-8").rstrip("\n")
 
 
-def validate(text: str) -> None:
-    """Raise ValueError if the text fails the gate or the brief."""
+def _quantity(text: str, ingredient: str) -> int | None:
+    """Return the amount stated for *ingredient*, or None if unstated."""
+    unit = MEASURED[ingredient]
+    found = re.search(rf"{ingredient}\s+(\d+)\s*{unit}\b", text)
+    return int(found.group(1)) if found else None
+
+
+def problems_with(text: str) -> list[str]:
+    """Collect every way *text* falls short of the brief; [] means valid."""
+    problems: list[str] = []
+
     if not text.strip():
-        raise ValueError("entry is only white space")
-    if not 1 <= len(text) <= MAX_CHARS:
-        raise ValueError(f"entry is {len(text)} characters, outside 1..{MAX_CHARS}")
-    missing = [tok for tok in REQUIRED_TOKENS if tok not in text]
-    if missing:
-        raise ValueError(f"entry is missing required components: {missing}")
-    check_amounts(text)
-    if EGGS_LITERAL not in text:
-        raise ValueError(f"entry does not state the eggs as {EGGS_LITERAL}")
-    for marker in TIP_MARKERS:
+        return ["the recipe is blank"]
+    if len(text) > CHAR_LIMIT:
+        problems.append(f"{len(text)} characters exceeds the {CHAR_LIMIT} limit")
+
+    # The dough is built on exactly one kilogram of strong flour.
+    flour = _quantity(text, "flour")
+    if flour is None:
+        problems.append("no flour amount is stated")
+    elif flour != 1000:
+        problems.append(f"flour is {flour} g, not the required 1000 g")
+
+    # Every other staple needs its amount too.
+    for ingredient in MEASURED:
+        if ingredient != "flour" and _quantity(text, ingredient) is None:
+            problems.append(f"no amount is stated for {ingredient}")
+
+    # Eggs are specified by count and weight.
+    if "4 eggs (200 g)" not in text:
+        problems.append("the eggs are not given as '4 eggs (200 g)'")
+
+    # Tangzhong, both glazes and the tips section must all be present.
+    for marker in SECTION_MARKERS:
         if marker not in text:
-            raise ValueError(f"entry is missing tip {marker}")
+            problems.append(f"missing section: {marker}")
+
+    # The tips are a numbered trio.
+    tips_tail = text.partition("Tips:")[2]
+    for number in (1, 2, 3):
+        if f"{number})" not in tips_tail:
+            problems.append(f"tip {number} is missing")
+
+    return problems
 
 
-def write_output(text: str) -> Path:
-    """Write text to the output entry.txt atomically; verify by re-reading."""
+def publish(text: str) -> Path:
+    """Write *text* to the output entry.txt and confirm the bytes landed."""
     out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / "entry.txt"
-    data = text.encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(dir=out_dir, prefix=".entry-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, target)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    if target.read_bytes() != data:
-        raise IOError("round-trip verification failed: output differs from entry")
-    return target
+    destination = out_dir / "entry.txt"
+    destination.write_text(text, encoding="utf-8")
+    if destination.read_bytes() != text.encode("utf-8"):
+        raise SystemExit("verification failed: published file differs")
+    return destination
 
 
-def main() -> int:
-    text = load_entry()
-    validate(text)
-    target = write_output(text)
-    print(f"wrote {target} ({len(text)} characters)")
+def run(argv: list[str]) -> int:
+    recipe = read_recipe()
+    problems = problems_with(recipe)
+    if problems:
+        for problem in problems:
+            print(f"invalid entry: {problem}", file=sys.stderr)
+        return 1
+    if "--check" in argv:
+        # Validation-only mode: report and stop before publishing.
+        print(f"entry is valid ({len(recipe)} characters)")
+        return 0
+    destination = publish(recipe)
+    print(f"published {destination} ({len(recipe)} characters)")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run(sys.argv[1:]))
